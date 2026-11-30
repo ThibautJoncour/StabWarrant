@@ -410,12 +410,60 @@ def yahoo_atm_term_structure():
     return spot, result, datetime.now(timezone.utc)
 
 
+
+def historical_atm_iv():
+    """Public daily IV30 history, separate from Yahoo live spot-ATM estimates."""
+    from html.parser import HTMLParser
+    class TableParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows, self.row, self.cell = [], None, None
+        def handle_starttag(self, tag, attrs):
+            if tag == "tr":
+                self.row = []
+            elif tag in ("td", "th") and self.row is not None:
+                self.cell = []
+        def handle_data(self, data):
+            if self.cell is not None:
+                self.cell.append(data)
+        def handle_endtag(self, tag):
+            if tag in ("td", "th") and self.cell is not None:
+                self.row.append("".join(self.cell).strip())
+                self.cell = None
+            elif tag == "tr" and self.row is not None:
+                self.rows.append(self.row)
+                self.row = None
+    url = "https://www.frenzycap.com/quote/nvda/historical-iv-rank"
+    parser = TableParser()
+    with urlopen(Request(url, headers={"User-Agent": "StabWarrant/1.0"}), timeout=12) as response:
+        parser.feed(response.read().decode("utf-8", errors="replace"))
+    rows = []
+    active = False
+    for row in parser.rows:
+        if len(row) >= 4 and row[0] == "Date":
+            active = "30-Day ATM IV" in row[2]
+        if active and len(row) == 4 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", row[0]):
+            try:
+                iv = float(row[2].replace("%", "").strip())
+                if np.isfinite(iv) and iv > 0:
+                    rows.append((pd.Timestamp(row[0]), iv))
+            except ValueError:
+                continue
+    if not rows:
+        raise ValueError("Historique IV30 indisponible chez Frenzy Capital")
+    return pd.DataFrame(rows, columns=["Date", "IV30"]).drop_duplicates("Date").sort_values("Date")
+
+
 app_ui = ui.page_fluid(
     ui.h2("Stability / Double No Touch Pricer — NVIDIA"),
     ui.card(
         ui.card_header("NVIDIA — Volatilité implicite ATM (Yahoo Finance)"),
         ui.output_ui("yahoo_iv_cards"),
         ui.input_action_button("refresh_yahoo_iv", "Actualiser les IV"),
+        ui.input_select("iv_history_days", "Historique IV ATM 1M", {"7": "7 jours", "30": "30 jours"}, selected="7"),
+        ui.output_plot("iv_history_plot"),
+        ui.output_text("iv_history_status"),
+        ui.p("Historique : ", ui.a("Frenzy Capital", href="https://www.frenzycap.com/quote/nvda/historical-iv-rank", target="_blank"), ". Méthodologie distincte des IV Yahoo affichées ci-dessus."),
         ui.p("IV annualisées, maturités constantes 30 / 90 / 180 jours. Données Yahoo potentiellement différées."),
     ),
 
@@ -526,6 +574,42 @@ def server(input, output, session):
             return yahoo_atm_term_structure(), None
         except Exception as exc:
             return None, str(exc)
+
+    @reactive.calc
+    @reactive.event(input.refresh_yahoo_iv, ignore_none=False)
+    def iv_history_data():
+        try:
+            return historical_atm_iv(), None
+        except Exception as exc:
+            return pd.DataFrame(columns=["Date", "IV30"]), str(exc)
+
+    @output
+    @render.plot
+    def iv_history_plot():
+        data, error = iv_history_data()
+        fig, ax = plt.subplots(figsize=(9, 3.5))
+        if error:
+            ax.text(0.5, 0.5, "Historique indisponible", ha="center", transform=ax.transAxes)
+        else:
+            cutoff = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize() - pd.Timedelta(days=int(input.iv_history_days()) - 1)
+            view = data[data["Date"] >= cutoff]
+            ax.plot(view["Date"], view["IV30"], marker="o")
+            if view.empty:
+                ax.text(0.5, 0.5, "Aucune observation sur la période", ha="center", transform=ax.transAxes)
+            ax.grid(alpha=0.25)
+            fig.autofmt_xdate()
+        ax.set_ylabel("IV annualisée (%)")
+        ax.set_title("NVDA — ATM 30 jours | Frenzy Capital")
+        fig.tight_layout()
+        return fig
+
+    @output
+    @render.text
+    def iv_history_status():
+        data, error = iv_history_data()
+        if error:
+            return "Source historique indisponible : " + error
+        return f"Dernière observation : {data.iloc[-1]['Date']:%Y-%m-%d} | {data.iloc[-1]['IV30']:.1f} %"
 
     @output
     @render.ui
