@@ -463,6 +463,11 @@ app_ui = ui.page_fluid(
         ui.input_select("iv_history_days", "Historique IV ATM 1M", {"7": "7 jours", "30": "30 jours"}, selected="7"),
         ui.output_plot("iv_history_plot"),
         ui.output_text("iv_history_status"),
+        ui.h4("NVDA — Z-score IV ATM 30j (252 séances)"),
+        ui.input_file("iv_z_csv", "Historique quotidien complet (CSV facultatif)", accept=[".csv"]),
+        ui.p("CSV : colonnes Date et IV30 (ou date et atm_iv_30d). Minimum 253 séances. Sans CSV, utilise les données publiques disponibles."),
+        ui.output_text("iv_z_status"),
+        ui.output_plot("iv_z_plot"),
         ui.p("Historique : ", ui.a("Frenzy Capital", href="https://www.frenzycap.com/quote/nvda/historical-iv-rank", target="_blank"), ". Méthodologie distincte des IV Yahoo affichées ci-dessus."),
         ui.p("IV annualisées, maturités constantes 30 / 90 / 180 jours. Données Yahoo potentiellement différées."),
     ),
@@ -610,6 +615,62 @@ def server(input, output, session):
         if error:
             return "Source historique indisponible : " + error
         return f"Dernière observation : {data.iloc[-1]['Date']:%Y-%m-%d} | {data.iloc[-1]['IV30']:.1f} %"
+
+    @reactive.calc
+    def iv_z_data():
+        files = input.iv_z_csv()
+        try:
+            if files:
+                data = pd.read_csv(files[0]["datapath"])
+                data.columns = data.columns.str.strip().str.lower()
+                data = data.rename(columns={"date": "Date", "iv30": "IV30", "atm_iv_30d": "IV30"})
+                data = data[["Date", "IV30"]].copy()
+                data["Date"] = pd.to_datetime(data["Date"], errors="raise").dt.normalize()
+                data["IV30"] = pd.to_numeric(data["IV30"].astype(str).str.replace("%", "", regex=False), errors="raise")
+                source = "CSV utilisateur (source homogène requise)"
+            else:
+                data, error = iv_history_data()
+                if error:
+                    raise ValueError(error)
+                data = data.copy()
+                source = "Frenzy Capital"
+            data = data.loc[np.isfinite(data["IV30"]) & (data["IV30"] > 0)].dropna(subset=["Date"]).drop_duplicates("Date").sort_values("Date")
+            past = data["IV30"].shift(1).rolling(252, min_periods=252)
+            data["Z"] = (data["IV30"] - past.mean()) / past.std(ddof=1).replace(0, np.nan)
+            return data, source, None
+        except Exception as exc:
+            return pd.DataFrame(columns=["Date", "IV30", "Z"]), "", str(exc)
+
+    @output
+    @render.text
+    def iv_z_status():
+        data, source, error = iv_z_data()
+        if error:
+            return "Z-score indisponible : " + error
+        valid = data.dropna(subset=["Z"])
+        if valid.empty:
+            return f"{source} : {len(data)} observations ; minimum 253 séances nécessaires. Importer un historique quotidien complet."
+        last = valid.iloc[-1]
+        return f"{source} | {len(data)} observations | {last['Date']:%Y-%m-%d} | Z-score : {last['Z']:+.2f}"
+
+    @output
+    @render.plot
+    def iv_z_plot():
+        data, source, error = iv_z_data()
+        fig, ax = plt.subplots(figsize=(9, 3.5))
+        valid = data.dropna(subset=["Z"])
+        if error or valid.empty:
+            ax.text(0.5, 0.5, "Historique insuffisant ou indisponible", ha="center", transform=ax.transAxes)
+        else:
+            ax.plot(valid["Date"], valid["Z"], color="tab:blue", marker="." if len(valid) < 10 else None)
+            for level in (-2, -1, 0, 1, 2):
+                ax.axhline(level, color="tab:red" if abs(level) == 2 else "gray", linestyle="--" if level else "-", alpha=0.65)
+            fig.autofmt_xdate()
+        ax.set_ylabel("Z-score")
+        ax.set_title("NVDA — IV ATM 30j / 252 séances précédentes")
+        ax.grid(alpha=0.2)
+        fig.tight_layout()
+        return fig
 
     @output
     @render.ui
