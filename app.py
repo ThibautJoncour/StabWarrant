@@ -41,7 +41,7 @@ def _number(value):
         return np.nan
 
 
-def import_shorts(path, filename):
+def import_shorts(path, filename, symbol="NVDA"):
     """Lit un export SG Excel/CSV. Exclut les produits non-Short et non-NVIDIA."""
     if filename.lower().endswith(".csv"):
         df = pd.read_csv(path, sep=None, engine="python", dtype=str, encoding="utf-8-sig")
@@ -74,12 +74,12 @@ def import_shorts(path, filename):
     if not required.issubset(df.columns):
         raise ValueError("Colonnes Short manquantes : " + ", ".join(sorted(required - set(df.columns))))
 
+    if symbol != "NVDA" and "Sous-jacent" not in df.columns:
+        raise ValueError("Export AVGO : colonne Sous-jacent obligatoire.")
     rows = []
     for _, row in df.iterrows():
         underlying = str(row.get("Sous-jacent", "")).strip().upper()
-        if underlying not in ("", "NAN", "NONE", "-") and not any(
-            x in underlying for x in ("NVIDIA", "NVDA")
-        ):
+        if not matches_asset(underlying, symbol) and (symbol != "NVDA" or underlying not in ("", "NAN", "NONE", "-")):
             continue
         kind = str(row.get("Type", "")).lower()
         leverage = _number(row.get("Levier"))
@@ -95,13 +95,13 @@ def import_shorts(path, filename):
             continue
         rows.append({
             "Mnémo": memo, "ISIN": row.get("ISIN"), "Type": "Short",
-            "Sous-jacent": "NVIDIA", "Levier": leverage,
+            "Sous-jacent": symbol, "Levier": leverage,
             "Bid_EUR": _number(row.get("Bid_EUR")), "Ask_EUR": ask,
             "Spot_USD": _number(row.get("Spot_USD")),
             "Frais_gestion_pct": _number(row.get("Frais_gestion_pct")),
         })
     if not rows:
-        raise ValueError("Aucun Short NVIDIA valide : vérifier Mnémo, Levier négatif et Vente.")
+        raise ValueError("Aucun Short valide : vérifier Mnémo, Levier négatif et Vente.")
     out = pd.DataFrame(rows)
     out["Source"] = f"Import utilisateur : {filename}"
     out["Date_extraction_UTC"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -263,7 +263,7 @@ def _export_excel(url, referer=None):
 def portfolio_short_delta(shorts, positions):
     """Delta approximatif des certificats Short SG, exprimé en EUR/USD.
 
-    Levier signé × prix de vente en euros / spot NVIDIA en dollars.
+    Levier signé × prix de vente en euros / spot du sous-jacent en dollars.
     Il s'agit d'une exposition locale qui doit être réactualisée.
     """
     cols = ["TICKER SHORT", "QTE SHORT", "LEVIER", "PRIX EUR",
@@ -360,10 +360,10 @@ def portfolio_greeks(batch, positions):
 
 
 
-def yahoo_atm_term_structure():
+def yahoo_atm_term_structure(symbol="NVDA"):
     """Spot-ATM call/put IV, interpolated in total variance across expiries."""
     import yfinance as yf
-    ticker = yf.Ticker("NVDA")
+    ticker = yf.Ticker(symbol)
     history = ticker.history(period="5d", auto_adjust=False)
     spot = float(history["Close"].dropna().iloc[-1])
     if not np.isfinite(spot) or spot <= 0:
@@ -411,7 +411,7 @@ def yahoo_atm_term_structure():
 
 
 
-def historical_atm_iv():
+def historical_atm_iv(symbol="NVDA"):
     """Public daily IV30 history, separate from Yahoo live spot-ATM estimates."""
     from html.parser import HTMLParser
     class TableParser(HTMLParser):
@@ -433,7 +433,7 @@ def historical_atm_iv():
             elif tag == "tr" and self.row is not None:
                 self.rows.append(self.row)
                 self.row = None
-    url = "https://www.frenzycap.com/quote/nvda/historical-iv-rank"
+    url = f"https://www.frenzycap.com/quote/{symbol.lower()}/historical-iv-rank"
     parser = TableParser()
     with urlopen(Request(url, headers={"User-Agent": "StabWarrant/1.0"}), timeout=12) as response:
         parser.feed(response.read().decode("utf-8", errors="replace"))
@@ -454,27 +454,33 @@ def historical_atm_iv():
     return pd.DataFrame(rows, columns=["Date", "IV30"]).drop_duplicates("Date").sort_values("Date")
 
 
+ASSETS = {"NVDA": ("NVIDIA", "NVDA"), "AVGO": ("BROADCOM", "AVGO")}
+
+def matches_asset(value, symbol):
+    return any(re.search(r"(?<![A-Z0-9])" + re.escape(alias) + r"(?![A-Z0-9])", str(value).upper()) for alias in ASSETS[symbol])
+
 app_ui = ui.page_fluid(
-    ui.h2("Stability / Double No Touch Pricer — NVIDIA"),
+    ui.h2("Stability / Double No Touch Pricer"),
+    ui.input_select("asset", "Sous-jacent", {"NVDA": "NVIDIA (NVDA)", "AVGO": "Broadcom (AVGO)"}),
     ui.card(
-        ui.card_header("NVIDIA — Volatilité implicite ATM (Yahoo Finance)"),
+        ui.card_header("Sous-jacent sélectionné — Volatilité implicite ATM (Yahoo Finance)"),
         ui.output_ui("yahoo_iv_cards"),
         ui.input_action_button("refresh_yahoo_iv", "Actualiser les IV"),
         ui.input_select("iv_history_days", "Historique IV ATM 1M", {"7": "7 jours", "30": "30 jours"}, selected="7"),
         ui.output_plot("iv_history_plot"),
         ui.output_text("iv_history_status"),
-        ui.h4("NVDA — Z-score IV ATM 30j (252 séances)"),
+        ui.h4("Z-score IV ATM 30j (252 séances)"),
         ui.input_file("iv_z_csv", "Historique quotidien complet (CSV facultatif)", accept=[".csv"]),
         ui.p("CSV : colonnes Date et IV30 (ou date et atm_iv_30d). Minimum 253 séances. Sans CSV, utilise les données publiques disponibles."),
         ui.output_text("iv_z_status"),
         ui.output_plot("iv_z_plot"),
-        ui.p("Historique : ", ui.a("Frenzy Capital", href="https://www.frenzycap.com/quote/nvda/historical-iv-rank", target="_blank"), ". Méthodologie distincte des IV Yahoo affichées ci-dessus."),
-        ui.p("IV annualisées, maturités constantes 30 / 90 / 180 jours. Données Yahoo potentiellement différées."),
+        ui.p("Historique : Frenzy Capital, selon le sous-jacent sélectionné. Méthodologie distincte des IV Yahoo."),
+        ui.p("IV annualisées, maturités constantes 30 / 90 / 180 jours. Données Yahoo potentiellement différées. Valeurs initiales du pricer illustratives, non live. Portefeuille et hedge limités au sous-jacent sélectionné."),
     ),
 
     ui.layout_sidebar(
         ui.sidebar(
-            ui.input_numeric("spot", "Spot NVIDIA USD", 162.716),
+            ui.input_numeric("spot", "Spot USD", 162.716),
             ui.input_numeric("lower", "Barrière basse", 140),
             ui.input_numeric("upper", "Barrière haute", 200),
             ui.input_numeric("sigma", "Volatilité (ex. 0.50)", 0.50),
@@ -482,10 +488,11 @@ app_ui = ui.page_fluid(
             ui.input_numeric("days", "Jours jusqu'à maturité", 90),
             ui.input_numeric("notional", "Nominal du Stability €", 10),
             ui.input_numeric("npaths", "Nombre de trajectoires", 30000, min=1000),
-            ui.download_button("download_sg", "Télécharger export Stability SG"),
+            ui.download_button("download_sg", "Télécharger export Stability SG (NVDA uniquement)"),
+            ui.p(ui.a("Catalogue SG : sélectionner Broadcom et exporter Excel", href="https://sgbourse.fr/product-search/stability/all-assettypes/or", target="_blank")),
             ui.input_file("sg_file", "Importer Stability SG Excel", accept=[".xlsx", ".xls"]),
-            ui.download_button("download_shorts_sg", "Télécharger Short SG NVIDIA Excel"),
-            ui.input_file("shorts_file", "Importer Short NVIDIA Excel/CSV", accept=[".xlsx", ".xls", ".csv"]),
+            ui.download_button("download_shorts_sg", "Télécharger Short SG Excel (NVDA uniquement)"),
+            ui.input_file("shorts_file", "Importer Short SG Excel/CSV", accept=[".xlsx", ".xls", ".csv"]),
             ui.download_button("export_shorts", "Exporter Short CSV"),
             ui.input_numeric("stability_qty", "Nombre de Stability détenus", 75, min=1, step=1),
             ui.download_button("download_hedges", "Exporter couvertures Delta CSV"),
@@ -500,7 +507,7 @@ app_ui = ui.page_fluid(
             ui.nav_panel("Scénarios Spot / IV",
                 ui.p("Repricing Monte Carlo de tous les Stability importés, à maturité restante constante. Référence : spot SG et IV de la barre latérale."),
                 ui.row(
-                    ui.column(6, ui.input_numeric("scenario_spot", "Spot NVIDIA scénario (USD)", 168, min=0.01, step=1)),
+                    ui.column(6, ui.input_numeric("scenario_spot", "Spot scénario (USD)", 168, min=0.01, step=1)),
                     ui.column(6, ui.input_slider("scenario_iv", "IV annuelle scénario (%)", min=1, max=200, value=50, step=1)),
                 ),
                 ui.input_action_button("scenario_run", "Repricer les Stability"),
@@ -511,7 +518,7 @@ app_ui = ui.page_fluid(
             ),
             ui.nav_panel(
                 "Portefeuille",
-                ui.h4("Portefeuille Stability NVIDIA"),
+                ui.h4("Portefeuille du sous-jacent sélectionné"),
                 ui.p("Saisissez chaque mnémonique et sa quantité. Les grecs unitaires sont "
                      "récupérés depuis l'export Stability SG importé dans la barre latérale."),
                 ui.p("Quantités positives = positions longues ; négatives = positions courtes."),
@@ -527,7 +534,7 @@ app_ui = ui.page_fluid(
                     ) for i in range(10)
                 ],
                 ui.hr(),
-                ui.h4("Couverture delta — certificats Short NVIDIA"),
+                ui.h4("Couverture delta — certificats Short du sous-jacent"),
                 ui.p("Importez l'Excel SG Short dans la barre latérale puis saisissez les tickers et les quantités. "
                      "Delta Short = levier signé × prix Vente (€) / spot ($). "
                      "Acheter un certificat Short (quantité positive) génère un delta négatif."),
@@ -556,9 +563,9 @@ app_ui = ui.page_fluid(
             ui.nav_panel("Pur Short Vol", ui.output_data_frame("short_vol_batch")),
             ui.nav_panel(
                 "Delta Hedge",
-                ui.p("Import des certificats NVIDIA Short SG ; delta instantané approximatif = "
-                     "levier quotidien × Ask / spot NVIDIA."),
-                ui.p("Source : ", ui.a("SG Bourse — certificats Short NVIDIA", href=SG_SHORT_URL, target="_blank")),
+                ui.p("Import des certificats Short SG du sous-jacent ; delta instantané approximatif = "
+                     "levier quotidien × Ask / spot du sous-jacent."),
+                ui.p("Source : ", ui.a("SG Bourse — certificats Short du sous-jacent", href=SG_SHORT_URL, target="_blank")),
                 ui.output_text("shorts_status"),
                 ui.output_data_frame("shorts_table"),
                 ui.output_text("hedge_status"),
@@ -572,19 +579,31 @@ app_ui = ui.page_fluid(
 
 def server(input, output, session):
 
+    @reactive.effect
+    @reactive.event(input.asset)
+    def reset_asset_inputs():
+        symbol = input.asset()
+        ui.update_numeric("spot", value=345.39 if symbol == "AVGO" else 162.716)
+        ui.update_numeric("lower", value=250 if symbol == "AVGO" else 140)
+        ui.update_numeric("upper", value=550 if symbol == "AVGO" else 200)
+        ui.update_numeric("sigma", value=0.541 if symbol == "AVGO" else 0.50)
+        ui.update_numeric("scenario_spot", value=345.39 if symbol == "AVGO" else 168)
+        ui.update_slider("scenario_iv", value=54 if symbol == "AVGO" else 50)
+
+
     @reactive.calc
-    @reactive.event(input.refresh_yahoo_iv, ignore_none=False)
+    @reactive.event(input.refresh_yahoo_iv, input.asset, ignore_none=False)
     def yahoo_iv_data():
         try:
-            return yahoo_atm_term_structure(), None
+            return yahoo_atm_term_structure(input.asset()), None
         except Exception as exc:
             return None, str(exc)
 
     @reactive.calc
-    @reactive.event(input.refresh_yahoo_iv, ignore_none=False)
+    @reactive.event(input.refresh_yahoo_iv, input.asset, ignore_none=False)
     def iv_history_data():
         try:
-            return historical_atm_iv(), None
+            return historical_atm_iv(input.asset()), None
         except Exception as exc:
             return pd.DataFrame(columns=["Date", "IV30"]), str(exc)
 
@@ -604,7 +623,7 @@ def server(input, output, session):
             ax.grid(alpha=0.25)
             fig.autofmt_xdate()
         ax.set_ylabel("IV annualisée (%)")
-        ax.set_title("NVDA — ATM 30 jours | Frenzy Capital")
+        ax.set_title(f"{input.asset()} — ATM 30 jours | Frenzy Capital")
         fig.tight_layout()
         return fig
 
@@ -622,6 +641,11 @@ def server(input, output, session):
         try:
             if files:
                 data = pd.read_csv(files[0]["datapath"])
+                data.columns = data.columns.str.strip().str.lower()
+                if input.asset() != "NVDA" and "symbol" not in data.columns:
+                    raise ValueError("CSV AVGO : colonne symbol obligatoire pour éviter de mélanger les historiques.")
+                if "symbol" in data.columns:
+                    data = data[data["symbol"].astype(str).str.strip().str.upper().eq(input.asset())]
                 data.columns = data.columns.str.strip().str.lower()
                 data = data.rename(columns={"date": "Date", "iv30": "IV30", "atm_iv_30d": "IV30"})
                 data = data[["Date", "IV30"]].copy()
@@ -663,11 +687,11 @@ def server(input, output, session):
             ax.text(0.5, 0.5, "Historique insuffisant ou indisponible", ha="center", transform=ax.transAxes)
         else:
             ax.plot(valid["Date"], valid["Z"], color="tab:blue", marker="." if len(valid) < 10 else None)
-            for level in (-2, -1, 0, 1, 2):
+            for level in (-2.5, -2, -1, 0, 1, 2, 2.5):
                 ax.axhline(level, color="tab:red" if abs(level) == 2 else "gray", linestyle="--" if level else "-", alpha=0.65)
             fig.autofmt_xdate()
         ax.set_ylabel("Z-score")
-        ax.set_title("NVDA — IV ATM 30j / 252 séances précédentes")
+        ax.set_title(f"{input.asset()} — IV ATM 30j / 252 séances précédentes")
         ax.grid(alpha=0.2)
         fig.tight_layout()
         return fig
@@ -693,11 +717,15 @@ def server(input, output, session):
     @output
     @render.download_button(filename="sg_stability_export.xlsx")
     def download_sg():
+        if input.asset() != "NVDA":
+            raise ValueError("Pour AVGO, exporter depuis le catalogue SG puis importer le fichier Excel.")
         yield from _export_excel(STAB_EXPORT_URL)
 
     @output
     @render.download_button(filename="sg_nvidia_shorts.xlsx")
     def download_shorts_sg():
+        if input.asset() != "NVDA":
+            raise ValueError("Pour AVGO, importer un export Short SG Broadcom.")
         yield from _export_excel(SG_SHORT_EXPORT_URL, SG_SHORT_URL)
 
     @reactive.calc
@@ -707,7 +735,7 @@ def server(input, output, session):
             return pd.DataFrame(columns=SHORT_COLS), "Non chargé", None
         item = files[0]
         try:
-            return import_shorts(item["datapath"], item["name"]), "Import utilisateur", None
+            return import_shorts(item["datapath"], item["name"], input.asset()), "Import utilisateur", None
         except Exception as exc:
             return pd.DataFrame(columns=SHORT_COLS), "Import impossible", str(exc)
 
@@ -727,7 +755,7 @@ def server(input, output, session):
         return render.DataGrid(shorts_data()[0], filters=True)
 
     @output
-    @render.download_button(filename=lambda: f"sg_nvidia_shorts_{datetime.now():%Y%m%d_%H%M}.csv")
+    @render.download_button(filename=lambda: f"sg_{input.asset().lower()}_shorts_{datetime.now():%Y%m%d_%H%M}.csv")
     def export_shorts():
         df, _, err = shorts_data()
         if err or df.empty:
@@ -735,7 +763,7 @@ def server(input, output, session):
         yield df.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig")
 
     @reactive.calc
-    @reactive.event(input.run)
+    @reactive.event(input.run, input.asset)
     def manual_calc():
         return compute_greeks(
             input.spot(), input.lower(), input.upper(), input.sigma(),
@@ -779,6 +807,14 @@ def server(input, output, session):
             df = pd.read_excel(files[0]["datapath"])
         except Exception as exc:
             return pd.DataFrame({"Erreur": [f"Import Excel impossible : {exc}"]})
+        symbol = input.asset()
+        asset_col = next((col for col in df.columns if str(col).strip().lower() in ("sous-jacent", "sous jacent", "actif", "nom de l'actif", "underlying")), None)
+        if asset_col is None and symbol != "NVDA":
+            return pd.DataFrame({"Erreur": ["Export AVGO : colonne Sous-jacent obligatoire."]})
+        if asset_col is not None:
+            df = df[df[asset_col].map(lambda value: matches_asset(value, symbol))]
+        if df.empty:
+            return pd.DataFrame({"Erreur": [f"Aucun Stability {symbol} dans cet export."]})
         rows = []
         for _, row in df.iterrows():
             try:
@@ -797,6 +833,7 @@ def server(input, output, session):
                 ask = _number_sg(row["Vente"])
                 distance = 100 * min((S0-lower)/S0, (upper-S0)/S0)
                 rows.append({
+                    "Sous-jacent": symbol,
                     "Mnemo": str(row.get("Mnémo", row.get("Mnémo.", ""))),
                     "Maturity": expiry.strftime("%Y-%m-%d"),
                     "Spot": S0, "Lower": lower, "Upper": upper,
@@ -826,7 +863,7 @@ def server(input, output, session):
         return render.DataGrid(batch_data(), filters=True)
 
     @reactive.calc
-    @reactive.event(input.scenario_run)
+    @reactive.event(input.scenario_run, input.asset)
     def scenario_data():
         base = batch_data()
         if base.empty or "Erreur" in base.columns:
@@ -1049,7 +1086,7 @@ def server(input, output, session):
         if err:
             return f"Erreur Short : {err}"
         if shorts.empty:
-            return "Importer ensuite le fichier Short SG NVIDIA."
+            return "Importer ensuite le fichier Short SG du sous-jacent."
         result = delta_hedges()
         return f"{result['Short'].notna().sum() if not result.empty else 0} hedges Short proposés."
 
@@ -1059,7 +1096,7 @@ def server(input, output, session):
         return render.DataGrid(delta_hedges(), filters=True)
 
     @output
-    @render.download_button(filename="nvda_stability_short_hedges.csv")
+    @render.download_button(filename=lambda: f"{input.asset().lower()}_stability_short_hedges.csv")
     def download_hedges():
         df = delta_hedges()
         if df.empty:
